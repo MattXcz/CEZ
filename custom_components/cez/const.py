@@ -49,6 +49,13 @@ AUTH_METHOD_PASSWORD = "password"
 AUTH_METHOD_BROWSER = "browser"
 CONF_REFRESH_TOKEN = "refresh_token"
 
+# PND portálové IDs potřebné pro fallback endpoint
+# POST https://pnd.cezdistribuce.cz/cezpnd2/external/data.
+# Doplnují se z /cezpnd2/external/dashboard/window/definition
+# a jsou ukládané jen lokálně v config entry.
+CONF_PND_DEVICE_SET_ID = "pnd_device_set_id"
+CONF_PND_ELECTROMETER_ID = "pnd_electrometer_id"
+
 # Názvy prostředí portálu dle landing aplikace (funkce environmentName).
 # Popisky voleb v config flow jsou dynamické (EAN), takže je nejde přeložit
 # přes translations/*.json - jazyk se vybírá podle hass.config.language.

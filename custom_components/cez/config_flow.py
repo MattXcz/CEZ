@@ -39,6 +39,8 @@ from .const import (
     CONF_HDO_SIGNAL,
     CONF_OM_TYPE,
     CONF_PARTNER,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PASSWORD,
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
@@ -87,6 +89,8 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._selected_uid: str = ""
         self._selected_partner: str = ""
         self._selected_anlage: str = ""
+        self._selected_pnd_device_set_id: str | int | None = None
+        self._selected_pnd_electrometer_id: str | int | None = None
         self._selected_title: str = ""
         self._selected_om_type: str = ""
         self._selected_environment: tuple[str, str] | None = None
@@ -737,6 +741,40 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         price_nt: float,
     ) -> FlowResult:
         """Vytvoří config entry."""
+        try:
+            client = await self._async_get_client()
+            definition = await client.get_pnd_portal_definition()
+            device_sets = definition.get("deviceSets") or []
+            electrometers = definition.get("electrometers") or []
+            if device_sets:
+                self._selected_pnd_device_set_id = device_sets[0].get("value")
+            matches = [
+                meter
+                for meter in electrometers
+                if self._selected_ean
+                and self._selected_ean in str(meter.get("label") or "")
+            ]
+            if len(matches) == 1:
+                self._selected_pnd_electrometer_id = matches[0].get("value")
+            elif len(electrometers) == 1:
+                self._selected_pnd_electrometer_id = electrometers[0].get("value")
+            if self._selected_pnd_device_set_id and self._selected_pnd_electrometer_id:
+                _LOGGER.debug(
+                    "PND portálová metadata nalezena (1 sada zařízení, 1 elektroměr)."
+                )
+            else:
+                _LOGGER.warning(
+                    "PND portálová metadata nebylo možné jednoznačně přiřadit "
+                    "k odběrnému místu (EAN=%s); MEPAS fallback se použije "
+                    "jen po ručním dohledání nebo kdyby integrace metadata obnovila.",
+                    self._selected_ean,
+                )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "Dohledání PND portálových identifikátorů selhalo, "
+                "fallback bude nedostupný: %s",
+                err,
+            )
         title = self._selected_title.strip() or f"ČEZ {self._selected_ean}".strip() or "ČEZ"
         _LOGGER.debug(
             "Config flow: vytvářím config entry (název vyplněn=%s, EAN uložen=%s).",
@@ -766,6 +804,16 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_HDO_SIGNAL: hdo_signal,
                 CONF_PRICE_VT: price_vt,
                 CONF_PRICE_NT: price_nt,
+                **(
+                    {CONF_PND_DEVICE_SET_ID: self._selected_pnd_device_set_id}
+                    if self._selected_pnd_device_set_id is not None
+                    else {}
+                ),
+                **(
+                    {CONF_PND_ELECTROMETER_ID: self._selected_pnd_electrometer_id}
+                    if self._selected_pnd_electrometer_id is not None
+                    else {}
+                ),
             },
         )
 

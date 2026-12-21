@@ -28,6 +28,8 @@ from .const import (
     CONF_HDO_SIGNAL,
     CONF_OM_TYPE,
     CONF_PARTNER,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PASSWORD,
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
@@ -244,6 +246,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         anlage=anlage,
         om_type=om_type,
         hdo_signal=entry.data.get(CONF_HDO_SIGNAL, ""),
+        pnd_device_set_id=entry.data.get(CONF_PND_DEVICE_SET_ID),
+        pnd_electrometer_id=entry.data.get(CONF_PND_ELECTROMETER_ID),
         on_uid_changed=_store_new_uid,
     )
     await coordinator.async_config_entry_first_refresh()

@@ -11,6 +11,7 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import aiohttp
@@ -59,6 +60,9 @@ SCOPE = "openid"
 # client_id převzat z tlačítka přihlášení na https://dip.cezdistribuce.cz/irj/portal
 CEZ_DISTRIBUCE_CLIENT_ID = "emiCuDBbivwYxraX.dip.dip.ext.zak.prod.v1"
 CEZ_DISTRIBUCE_BASE_URL = "https://dip.cezdistribuce.cz/irj/portal"
+PND_PORTAL_BASE_URL = "https://pnd.cezdistribuce.cz/cezpnd2"
+PND_ASSEMBLY_PROFILE_CONSUMPTION = -1001
+PND_ASSEMBLY_PROFILE_PRODUCTION = -1003
 
 LOGIN_RETRIES = 2
 
@@ -98,6 +102,18 @@ class CezAuthCodeError(CezAuthError):
 
 class CezApiError(Exception):
     """Obecná chyba API."""
+    status_code: int | None = None
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class CezMepasForbiddenError(CezApiError):
+    """MEPAS/AWS Gateway odmítl partnera nebo EAN oprávněním (HTTP 403)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=403)
 
 
 class CezUnexpectedLoginPageError(CezApiError):
@@ -1288,6 +1304,11 @@ class CezDistribuceApiClient:
                 ) from err
 
         detail = f" Poslední odpověď HTTP {last_status}: {last_body[:300]!r}" if last_status else ""
+        if last_status == 403:
+            raise CezMepasForbiddenError(
+                f"Nepodařilo se získat data z: {url} "
+                f"(MEPAS/AWS Gateway odmítl přístup HTTP 403).{detail}"
+            )
         raise CezApiError(
             f"Nepodařilo se získat data z: {url} (MEPAS auth selhává opakovaně).{detail}"
         )
@@ -1476,6 +1497,84 @@ class CezDistribuceApiClient:
             "anonymous/vyhledani-odstavek?path=shutdown-search",
             json={"eans": [ean]},
         )
+
+    # ------------------------------------------------------------------
+    # PND portál (fallback, když MEPAS vrací 403)
+    # ------------------------------------------------------------------
+
+    async def get_pnd_portal_definition(self) -> dict:
+        """Získá dostupné sady zařízení a elektroměry z PND UI."""
+        if not self.has_portal_login:
+            raise CezApiError(
+                "Fallback PND portálu není dostupný bez přihlášení heslem."
+            )
+        url = f"{PND_PORTAL_BASE_URL}/external/dashboard/window/definition"
+        headers = {"X-Request-Token": self._api_token} if self._api_token else {}
+        async with aiohttp.ClientSession(
+            cookie_jar=self._auth_cookies, timeout=REQUEST_TIMEOUT
+        ) as session:
+            async with session.get(url, headers=headers) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    raise CezApiError(
+                        f"HTTP {resp.status} pro PND definici: {text[:300]}",
+                        status_code=resp.status,
+                    )
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError as err:
+                    raise CezApiError(
+                        f"Neplatná JSON odpověď PND definice: {text[:200]!r}"
+                    ) from err
+        return data if isinstance(data, dict) else {}
+
+    async def get_pnd_portal_profile(
+        self,
+        device_set_id: int | str,
+        electrometer_id: int | str,
+        date_from: datetime,
+        date_to: datetime,
+        *,
+        production: bool = False,
+    ) -> dict:
+        """Stáhne 15min +A/-A profil přes stejný JSON endpoint jako PND UI."""
+        if not self.has_portal_login:
+            raise CezApiError(
+                "Fallback PND portálu není dostupný bez přihlášení heslem."
+            )
+        url = f"{PND_PORTAL_BASE_URL}/external/data"
+        body = {
+            "format": "table",
+            "idAssembly": (
+                PND_ASSEMBLY_PROFILE_PRODUCTION
+                if production
+                else PND_ASSEMBLY_PROFILE_CONSUMPTION
+            ),
+            "idDeviceSet": int(device_set_id) if str(device_set_id).isdigit() else device_set_id,
+            "intervalFrom": date_from.strftime("%d.%m.%Y %H:%M"),
+            "intervalTo": date_to.strftime("%d.%m.%Y %H:%M"),
+            "compareFrom": None,
+            "opmId": None,
+            "electrometerId": str(electrometer_id),
+        }
+        headers = {"X-Request-Token": self._api_token} if self._api_token else {}
+        async with aiohttp.ClientSession(
+            cookie_jar=self._auth_cookies, timeout=REQUEST_TIMEOUT
+        ) as session:
+            async with session.post(url, headers=headers, json=body) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    raise CezApiError(
+                        f"HTTP {resp.status} pro PND profil: {text[:300]}",
+                        status_code=resp.status,
+                    )
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError as err:
+                    raise CezApiError(
+                        f"Neplatná JSON odpověď PND profilu: {text[:200]!r}"
+                    ) from err
+        return data if isinstance(data, dict) else {}
 
     # ------------------------------------------------------------------
     # Veřejné metody API (MEPAS/AWS Gateway - hodinová/15min spotřeba)

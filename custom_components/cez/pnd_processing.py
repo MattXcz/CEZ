@@ -11,6 +11,90 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
+PND_STATUS_MISSING = 64
+
+
+def parse_pnd_portal_number(value: Any) -> float | None:
+    """Naparsuje české desetinné číslo PND (např. '6 419,457')."""
+    if value is None:
+        return None
+    raw = (
+        str(value)
+        .replace("\u00a0", "")
+        .replace("\u202f", "")
+        .replace(" ", "")
+        .replace(",", ".")
+    )
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return None
+
+
+def parse_pnd_portal_timestamp(
+    value: str,
+    local_tz: Any,
+) -> datetime:
+    """Naparsuje PND 'dd.mm.yyyy HH:MM', včetně 24:00, jako UTC konec."""
+    day_part, time_part = value.strip().split(" ")
+    day = datetime.strptime(day_part, "%d.%m.%Y")
+    hour, minute = (int(part) for part in time_part.split(":"))
+    naive = day + timedelta(hours=hour, minutes=minute)
+    local = (
+        local_tz.localize(naive)
+        if hasattr(local_tz, "localize")
+        else naive.replace(tzinfo=local_tz)
+    )
+    return local.astimezone(timezone.utc)
+
+
+def portal_profile_to_mepas_entries(
+    response: dict[str, Any],
+    local_tz: Any,
+    production: bool = False,
+) -> list[dict[str, Any]]:
+    """Převede JSON tabulku PND profilu na tvar kompatibilní s process_pnd_response.
+
+    'time' je nastavena na KONEC intervalu. Hodnota chybějícího intervalu
+    je vynechána; status 64 se bere jako žádná hodnota.
+    """
+    if not response.get("hasData"):
+        return []
+    value_column: str | None = None
+    prefix = "-A" if production else "+A"
+    for column in response.get("columns") or []:
+        if str(column.get("name", "")).startswith(prefix):
+            value_column = str(column.get("id"))
+            break
+    if value_column is None:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    timestamp_seen: Counter[str] = Counter()
+    for row in response.get("values") or []:
+        timestamp_cell = row.get("1000") or {}
+        raw_timestamp = timestamp_cell.get("v")
+        if not isinstance(raw_timestamp, str):
+            continue
+        try:
+            end_time = parse_pnd_portal_timestamp(raw_timestamp, local_tz)
+        except (KeyError, ValueError, TypeError):
+            continue
+        timestamp_seen[raw_timestamp] += 1
+        cell = row.get(value_column) or {}
+        if cell.get("s") == PND_STATUS_MISSING:
+            continue
+        value = parse_pnd_portal_number(cell.get("v"))
+        if value is None:
+            continue
+        entries.append(
+            {
+                "time": end_time.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "value": value,
+            }
+        )
+    entries.sort(key=lambda entry: entry["time"])
+    return entries
 
 
 def infer_interval_minutes(
@@ -202,6 +286,7 @@ async def fetch_pnd_chunked(
     assembly_code: str,
     max_interval_days: int,
     on_chunk_error: Any = None,
+    on_mepas_forbidden: Any = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Stáhne /pnd/data v částech <= max_interval_days (tvrdý limit API -
     ověřeno: 366 dní projde, 367 ne).
@@ -228,8 +313,28 @@ async def fetch_pnd_chunked(
                 assembly_code=assembly_code,
             )
         except Exception as err:  # noqa: BLE001 - typ chyby je na volajícím
-            if on_chunk_error:
-                on_chunk_error(chunk_start, chunk_end, err)
+            if (
+                getattr(err, "status_code", None) == 403
+                and on_mepas_forbidden is not None
+            ):
+                try:
+                    portal_points, portal_unit = await on_mepas_forbidden(
+                        chunk_start, chunk_end, err
+                    )
+                    if portal_points:
+                        results.extend(portal_points)
+                        if unit is None:
+                            unit = portal_unit
+                except Exception as portal_err:  # noqa: BLE001
+                    if on_chunk_error:
+                        on_chunk_error(
+                            chunk_start,
+                            chunk_end,
+                            portal_err,
+                        )
+            else:
+                if on_chunk_error:
+                    on_chunk_error(chunk_start, chunk_end, err)
             chunk_start = chunk_end
             continue
 
