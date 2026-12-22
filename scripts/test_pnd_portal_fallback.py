@@ -64,9 +64,38 @@ def test_dst_fallback_uses_europe_prague() -> None:
     assert autumn.astimezone(tz).utcoffset() == timedelta(hours=1)
 
 
+def test_autumn_repeated_local_times_have_distinct_utc_times() -> None:
+    tz = ZoneInfo("Europe/Prague")
+    response = {
+        "hasData": True,
+        "columns": [
+            {"id": "1000", "name": "Čas"},
+            {"id": "2001", "name": "+A [kW]"},
+        ],
+        "values": [
+            {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "1,000", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "1,100", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "1,200", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "1,300", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "1,400", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "1,500", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "1,600", "s": 32}},
+            {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "1,700", "s": 32}},
+        ],
+    }
+
+    entries = portal_profile_to_mepas_entries(response, tz)
+    times = [entry["time"] for entry in entries]
+    assert len(times) == 8
+    assert len(set(times)) == 8
+    assert times[0] == "2026-10-25T00:00:00.000Z"
+    assert times[4] == "2026-10-25T01:00:00.000Z"
+
+
 if __name__ == "__main__":
     test_number()
     test_timestamp_and_aggregation()
     test_missing_and_incomplete_hour()
     test_dst_fallback_uses_europe_prague()
+    test_autumn_repeated_local_times_have_distinct_utc_times()
     print("PND portal fallback offline tests OK")
