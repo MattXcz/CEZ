@@ -58,6 +58,35 @@ def parse_pnd_portal_timestamp(
     return local.astimezone(timezone.utc)
 
 
+def parse_pnd_portal_timestamp_after(
+    value: str,
+    local_tz: Any,
+    previous_utc: datetime | None,
+) -> datetime:
+    """Vybere správný výskyt opakovaného místního času.
+
+    Kandidáty fold=0/1 se srovnají s předchozím UTC bodem. Za složité
+    25hodinové dny se tím zachová rostoucí UTC posloupnost a stav jednoho
+    podzimního přechodu se automaticky nenechá přenést na další.
+    """
+    naive = parse_pnd_portal_naive(value)
+    candidates: list[datetime] = []
+    for fold in (0, 1):
+        try:
+            candidates.append(parse_pnd_portal_timestamp(value, local_tz, fold=fold))
+        except (KeyError, ValueError, TypeError):
+            continue
+
+    unique = list(dict.fromkeys(candidates))
+    if previous_utc is None or len(unique) == 1:
+        return unique[0]
+
+    later = [candidate for candidate in unique if candidate >= previous_utc]
+    if later:
+        return min(later, key=lambda candidate: (candidate - previous_utc, candidate))
+    return max(unique)
+
+
 def portal_profile_to_mepas_entries(
     response: dict[str, Any],
     local_tz: Any,
@@ -80,23 +109,19 @@ def portal_profile_to_mepas_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    previous_naive: datetime | None = None
-    second_occurrence = False
+    previous_utc: datetime | None = None
     for row in response.get("values") or []:
         timestamp_cell = row.get("1000") or {}
         raw_timestamp = timestamp_cell.get("v")
         if not isinstance(raw_timestamp, str):
             continue
         try:
-            naive = parse_pnd_portal_naive(raw_timestamp)
-            if previous_naive is not None and naive <= previous_naive:
-                second_occurrence = True
-            end_time = parse_pnd_portal_timestamp(
+            end_time = parse_pnd_portal_timestamp_after(
                 raw_timestamp,
                 local_tz,
-                fold=1 if second_occurrence else 0,
+                previous_utc,
             )
-            previous_naive = naive
+            previous_utc = end_time
         except (KeyError, ValueError, TypeError):
             continue
         cell = row.get(value_column) or {}
