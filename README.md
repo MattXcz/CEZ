@@ -229,6 +229,27 @@ cez:<ean>_consumption
 
 Statistiku lze zobrazit například pomocí karty **Graf statistik** nebo ji přidat jako zdroj do Energy dashboardu.
 
+#### Fallback přes Portál naměřených dat
+
+Pokud MEPAS/AWS gateway pro přihlášený účet vrátí HTTP 403, integrace při
+přihlášení e-mailem a heslem může stejný 15minutový profil spotřeby stáhnout
+přes PND portál (`idAssembly: -1001`) s existující portálovou CAS session.
+Hodnoty se převedou z kW na kWh a agregují se přesně stejně jako u MEPAS dat.
+
+Fallback se použije jen po 403 z `pnd/data`. Pokud MEPAS funguje, chování se
+nemění. Portálová metadata `idDeviceSet` a `electrometerId` se při nastavení
+dohledají z PND `window/definition`; pokud není jednoznačné přiřazení k EAN,
+integrace ho nehá dá, zapíše warning a fallback se nepokusí použít.
+
+Fallback nepřestává obnovovat odečty, HDO ani ostatní entity; chyba se loguje
+jako warning. PND zveřejňuje data se zpožděním (typicky D-1), desetinná čárka,
+čas `24:00`, chybějící intervaly a DST 23/25 hodinové dny jsou zpracovány.
+Neúplná hodina se do statistik neimportuje.
+
+Pro výrobu/mikrozdroj je v kódu připraven samostatný profil exportu `-A`
+(assembly `-1003`). Reálné ověření na účtu s mikrozdrojem zatím chybí; pokud
+na tomto profilu přijde ověřitelný výstup, lze ho zahrnout stejnou cestou.
+
 Ukázka YAML konfigurace karty `statistics-graph`:
 
 ```yaml

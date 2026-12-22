@@ -40,6 +40,8 @@ from .const import (
     MAX_PND_INTERVAL_DAYS,
     OM_TYPE_CONSUMPTION,
     OM_TYPES_PRODUCTION,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     PND_ASSEMBLY_DAILY_REGISTERS,
     PND_INTERVAL_MINUTES_BY_ASSEMBLY,
     PND_KNOWN_ASSEMBLY_CODES,
@@ -65,6 +67,7 @@ from .pnd_processing import (
     find_statistic_gaps,
     infer_interval_minutes,
     process_pnd_response,
+    portal_profile_to_mepas_entries,
     reading_baseline,
     reading_registers,
     summarize_energy_periods,
@@ -98,6 +101,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         anlage: str = "",
         om_type: str = OM_TYPE_CONSUMPTION,
         hdo_signal: str = "",
+        pnd_device_set_id: str | int | None = None,
+        pnd_electrometer_id: str | int | None = None,
         on_uid_changed: Callable[[str], None] | None = None,
     ) -> None:
         self._client = client
@@ -116,6 +121,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._partner = partner
         self._anlage = anlage
         self._om_type = om_type or OM_TYPE_CONSUMPTION
+        self._pnd_device_set_id = pnd_device_set_id
+        self._pnd_electrometer_id = pnd_electrometer_id
         # Výroba/mikrozdroj (FVE) - dodávka aktivní energie DO sítě, ne
         # odběr z ní. HDO signály/tarify se jí netýkají a hodinová
         # statistika se pojmenovává jinak (viz issue #24).
@@ -397,6 +404,38 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         suffix = "production" if self._is_production else "consumption"
         return f"{DOMAIN}:{safe_id}_{suffix}"
 
+    async def _async_fetch_pnd_portal_profile(
+        self,
+        chunk_start: datetime,
+        chunk_end: datetime,
+        err: Exception,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Fallback 15min profilu přes PND portál po HTTP 403 z MEPAS."""
+        if not self._client.has_portal_login:
+            raise CezApiError("PND portálový fallback vyžaduje přihlášení heslem.")
+        local_tz = dt_util.now().tzinfo
+        local_start = chunk_start.astimezone(local_tz).replace(tzinfo=None)
+        local_end = chunk_end.astimezone(local_tz).replace(tzinfo=None)
+        _LOGGER.warning(
+            "MEPAS pnd/data odmítl přístup HTTP 403 pro EAN %s "
+            "(%s); používám fallback PND portálu.",
+            self._ean,
+            err,
+        )
+        response = await self._client.get_pnd_portal_profile(
+            self._pnd_device_set_id,
+            self._pnd_electrometer_id,
+            local_start,
+            local_end,
+            production=self._is_production,
+        )
+        entries = portal_profile_to_mepas_entries(
+            response,
+            local_tz,
+            production=self._is_production,
+        )
+        return entries, "kW"
+
     async def _async_update_pnd_statistics(self) -> None:
         statistic_id = self._statistic_id()
         recorder = get_instance(self.hass)
@@ -506,6 +545,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._assembly_code,
             MAX_PND_INTERVAL_DAYS,
             on_chunk_error=_log_chunk_error,
+            on_mepas_forbidden=(
+                self._async_fetch_pnd_portal_profile
+                if self._pnd_device_set_id is not None
+                and self._pnd_electrometer_id is not None
+                else None
+            ),
         )
         if not raw_points:
             if chunk_errors:
