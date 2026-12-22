@@ -31,21 +31,60 @@ def parse_pnd_portal_number(value: Any) -> float | None:
         return None
 
 
-def parse_pnd_portal_timestamp(
-    value: str,
-    local_tz: Any,
-) -> datetime:
-    """Naparsuje PND 'dd.mm.yyyy HH:MM', včetně 24:00, jako UTC konec."""
+def parse_pnd_portal_naive(value: str) -> datetime:
+    """Naparsuje PND 'dd.mm.yyyy HH:MM', včetně 24:00, bez timezone."""
     day_part, time_part = value.strip().split(" ")
     day = datetime.strptime(day_part, "%d.%m.%Y")
     hour, minute = (int(part) for part in time_part.split(":"))
-    naive = day + timedelta(hours=hour, minutes=minute)
-    local = (
-        local_tz.localize(naive)
-        if hasattr(local_tz, "localize")
-        else naive.replace(tzinfo=local_tz)
-    )
+    return day + timedelta(hours=hour, minutes=minute)
+
+
+def parse_pnd_portal_timestamp(
+    value: str,
+    local_tz: Any,
+    fold: int = 0,
+) -> datetime:
+    """Naparsuje PND 'dd.mm.yyyy HH:MM', včetně 24:00, jako UTC konec.
+
+    fold=0 je první výskyt, fold=1 druhý výskyt lokálního času při
+    podzimní změně DST. Volající nad více řádky musí fold nastavit podle
+    pořadí PND řádků; tento default zůstává kompatibilní pro jednoduché volání.
+    """
+    naive = parse_pnd_portal_naive(value)
+    if hasattr(local_tz, "localize"):
+        local = local_tz.localize(naive, is_dst=(fold == 0))
+    else:
+        local = naive.replace(tzinfo=local_tz, fold=fold)
     return local.astimezone(timezone.utc)
+
+
+def parse_pnd_portal_timestamp_after(
+    value: str,
+    local_tz: Any,
+    previous_utc: datetime | None,
+) -> datetime:
+    """Vybere správný výskyt opakovaného místního času.
+
+    Kandidáty fold=0/1 se srovnají s předchozím UTC bodem. Za složité
+    25hodinové dny se tím zachová rostoucí UTC posloupnost a stav jednoho
+    podzimního přechodu se automaticky nenechá přenést na další.
+    """
+    naive = parse_pnd_portal_naive(value)
+    candidates: list[datetime] = []
+    for fold in (0, 1):
+        try:
+            candidates.append(parse_pnd_portal_timestamp(value, local_tz, fold=fold))
+        except (KeyError, ValueError, TypeError):
+            continue
+
+    unique = list(dict.fromkeys(candidates))
+    if previous_utc is None or len(unique) == 1:
+        return unique[0]
+
+    later = [candidate for candidate in unique if candidate >= previous_utc]
+    if later:
+        return min(later, key=lambda candidate: (candidate - previous_utc, candidate))
+    return max(unique)
 
 
 def portal_profile_to_mepas_entries(
@@ -70,17 +109,21 @@ def portal_profile_to_mepas_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    timestamp_seen: Counter[str] = Counter()
+    previous_utc: datetime | None = None
     for row in response.get("values") or []:
         timestamp_cell = row.get("1000") or {}
         raw_timestamp = timestamp_cell.get("v")
         if not isinstance(raw_timestamp, str):
             continue
         try:
-            end_time = parse_pnd_portal_timestamp(raw_timestamp, local_tz)
+            end_time = parse_pnd_portal_timestamp_after(
+                raw_timestamp,
+                local_tz,
+                previous_utc,
+            )
+            previous_utc = end_time
         except (KeyError, ValueError, TypeError):
             continue
-        timestamp_seen[raw_timestamp] += 1
         cell = row.get(value_column) or {}
         if cell.get("s") == PND_STATUS_MISSING:
             continue
