@@ -413,6 +413,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fallback 15min profilu přes PND portál po HTTP 403 z MEPAS."""
         if not self._client.has_portal_login:
             raise CezApiError("PND portálový fallback vyžaduje přihlášení heslem.")
+        if self._pnd_device_set_id is None or self._pnd_electrometer_id is None:
+            await self._async_resolve_pnd_ids()
         local_tz = dt_util.now().tzinfo
         local_start = chunk_start.astimezone(local_tz).replace(tzinfo=None)
         local_end = chunk_end.astimezone(local_tz).replace(tzinfo=None)
@@ -435,6 +437,24 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             production=self._is_production,
         )
         return entries, "kW"
+
+    async def _async_resolve_pnd_ids(self) -> None:
+        """Dohledá PND ID u instalací, které je nemají v config entry."""
+        definition = await self._client.get_pnd_portal_definition()
+        device_sets = definition.get("deviceSets") or []
+        meters = definition.get("electrometers") or []
+        matches = [m for m in meters if self._ean in str(m.get("label") or "")]
+        if len(matches) != 1:
+            matches = meters if len(meters) == 1 else []
+        device_set = device_sets[0].get("value") if device_sets else None
+        meter = matches[0].get("value") if matches else None
+        if device_set is None or meter is None:
+            raise CezApiError(
+                f"PND: nelze určit sadu zařízení/elektroměr (sad {len(device_sets)}, "
+                f"elektroměrů {len(meters)})."
+            )
+        self._pnd_device_set_id = device_set
+        self._pnd_electrometer_id = meter
 
     async def _async_update_pnd_statistics(self) -> None:
         statistic_id = self._statistic_id()
@@ -547,8 +567,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             on_chunk_error=_log_chunk_error,
             on_mepas_forbidden=(
                 self._async_fetch_pnd_portal_profile
-                if self._pnd_device_set_id is not None
-                and self._pnd_electrometer_id is not None
+                if self._client.has_portal_login
                 else None
             ),
         )

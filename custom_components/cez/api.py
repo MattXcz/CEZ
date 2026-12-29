@@ -61,6 +61,7 @@ SCOPE = "openid"
 CEZ_DISTRIBUCE_CLIENT_ID = "emiCuDBbivwYxraX.dip.dip.ext.zak.prod.v1"
 CEZ_DISTRIBUCE_BASE_URL = "https://dip.cezdistribuce.cz/irj/portal"
 PND_PORTAL_BASE_URL = "https://pnd.cezdistribuce.cz/cezpnd2"
+PND_LOGIN_COOLDOWN = 6 * 3600 
 PND_ASSEMBLY_PROFILE_CONSUMPTION = -1001
 PND_ASSEMBLY_PROFILE_PRODUCTION = -1003
 
@@ -516,6 +517,9 @@ class CezDistribuceApiClient:
 
         # Sdílíme jeden aiohttp session, ale potřebujeme oddělit cookie jary
         self._auth_cookie_jar = aiohttp.CookieJar()
+        # PND portál má vlastní SSO session, nezávislou na DIP.
+        self._pnd_cookie_jar: aiohttp.CookieJar | None = None
+        self._pnd_login_failed_at: float | None = None
         self._anon_cookie_jar = aiohttp.CookieJar()
 
         # Tokeny pro ČEZ API
@@ -1509,24 +1513,82 @@ class CezDistribuceApiClient:
                 "Fallback PND portálu není dostupný bez přihlášení heslem."
             )
         url = f"{PND_PORTAL_BASE_URL}/external/dashboard/window/definition"
-        headers = {"X-Request-Token": self._api_token} if self._api_token else {}
+        return await self._pnd_request("GET", url, "definici")
+
+    async def _pnd_login(self, session: aiohttp.ClientSession) -> None:
+        """Přihlášení na PND stejně jako v prohlížeči: PND -> CAS -> zpět."""
+        if (
+            self._pnd_login_failed_at is not None
+            and time.monotonic() - self._pnd_login_failed_at < PND_LOGIN_COOLDOWN
+        ):
+            # Neopakovat odmítnuté heslo pro každé okno dat (zámek účtu).
+            raise CezApiError("Přihlášení na PND nedávno selhalo, zatím ho neopakuji.")
+
+        pnd_host = urllib.parse.urlsplit(PND_PORTAL_BASE_URL).hostname
+        async with session.get(f"{PND_PORTAL_BASE_URL}/external/dashboard/view") as resp:
+            login_url = resp.url
+            html = await resp.text()
+        if login_url.host == pnd_host and resp.status == 200:
+            return  # session je stále platná
+
+        execution = BeautifulSoup(html, "html.parser").find("input", {"name": "execution"})
+        if (
+            login_url.scheme != "https"
+            or login_url.host != "mepas.cez.cz"
+            or execution is None
+        ):
+            raise CezApiError(
+                f"PND login: neočekávaná stránka {login_url.host}{login_url.path}"
+            )
+        # POST na celou URL formuláře, včetně ?service=...
+        async with session.post(
+            login_url,
+            data={
+                "username": self._username,
+                "password": self._password,
+                "execution": execution.get("value", ""),
+                "_eventId": "submit",
+                "geolocation": "",
+            },
+        ) as resp:
+            if resp.status != 200 or resp.url.host != pnd_host:
+                self._pnd_login_failed_at = time.monotonic()
+                raise CezApiError(
+                    f"PND login selhal: HTTP {resp.status}, {resp.url.host}{resp.url.path}",
+                    status_code=resp.status,
+                )
+        self._pnd_login_failed_at = None
+
+    async def _pnd_request(
+        self, method: str, url: str, what: str, body: dict | None = None
+    ) -> dict:
+        """JSON požadavek na PND; při neplatné session se jednou přihlásí."""
+        if self._pnd_cookie_jar is None:
+            self._pnd_cookie_jar = aiohttp.CookieJar(quote_cookie=False)
         async with aiohttp.ClientSession(
-            cookie_jar=self._auth_cookies, timeout=REQUEST_TIMEOUT
+            cookie_jar=self._pnd_cookie_jar,
+            timeout=REQUEST_TIMEOUT,
+            requote_redirect_url=False,   # adresy CAS/OAuth neupravovat
         ) as session:
-            async with session.get(url, headers=headers) as resp:
-                text = await resp.text()
-                if resp.status >= 400:
-                    raise CezApiError(
-                        f"HTTP {resp.status} pro PND definici: {text[:300]}",
-                        status_code=resp.status,
-                    )
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError as err:
-                    raise CezApiError(
-                        f"Neplatná JSON odpověď PND definice: {text[:200]!r}"
-                    ) from err
-        return data if isinstance(data, dict) else {}
+            for attempt in range(2):
+                async with session.request(
+                    method, url, json=body, allow_redirects=False
+                ) as resp:
+                    status = resp.status
+                    text = await resp.text()
+                if status == 200:
+                    try:
+                        data = json.loads(text)
+                    except json.JSONDecodeError:
+                        pass  # HTML = vypršelá session
+                    else:
+                        return data if isinstance(data, dict) else {}
+                if attempt == 0:
+                    self._pnd_cookie_jar.clear()
+                    await self._pnd_login(session)
+        raise CezApiError(
+            f"HTTP {status} pro PND {what}: {text[:300]!r}", status_code=status
+        )
 
     async def get_pnd_portal_profile(
         self,
@@ -1557,24 +1619,7 @@ class CezDistribuceApiClient:
             "opmId": None,
             "electrometerId": str(electrometer_id),
         }
-        headers = {"X-Request-Token": self._api_token} if self._api_token else {}
-        async with aiohttp.ClientSession(
-            cookie_jar=self._auth_cookies, timeout=REQUEST_TIMEOUT
-        ) as session:
-            async with session.post(url, headers=headers, json=body) as resp:
-                text = await resp.text()
-                if resp.status >= 400:
-                    raise CezApiError(
-                        f"HTTP {resp.status} pro PND profil: {text[:300]}",
-                        status_code=resp.status,
-                    )
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError as err:
-                    raise CezApiError(
-                        f"Neplatná JSON odpověď PND profilu: {text[:200]!r}"
-                    ) from err
-        return data if isinstance(data, dict) else {}
+        return await self._pnd_request("POST", url, "profil", body)
 
     # ------------------------------------------------------------------
     # Veřejné metody API (MEPAS/AWS Gateway - hodinová/15min spotřeba)
