@@ -446,7 +446,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         matches = [m for m in meters if self._ean in str(m.get("label") or "")]
         if len(matches) != 1:
             matches = meters if len(meters) == 1 else []
-        device_set = device_sets[0].get("value") if device_sets else None
+        # Bez explicitního ID je automatické dohledání bezpečné jen tehdy,
+        # když portál vrátí právě jednu sadu zařízení. Více sad je stejně
+        # nejednoznačných jako více elektroměrů.
+        device_set = device_sets[0].get("value") if len(device_sets) == 1 else None
         meter = matches[0].get("value") if matches else None
         if device_set is None or meter is None:
             raise CezApiError(
