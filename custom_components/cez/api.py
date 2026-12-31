@@ -1551,8 +1551,15 @@ class CezDistribuceApiClient:
                 "geolocation": "",
             },
         ) as resp:
+            html = await resp.text()
+            credentials_rejected = (
+                resp.status in (200, 302)
+                and resp.url.host == "mepas.cez.cz"
+                and _is_login_form(html)
+            )
             if resp.status != 200 or resp.url.host != pnd_host:
-                self._pnd_login_failed_at = time.monotonic()
+                if credentials_rejected:
+                    self._pnd_login_failed_at = time.monotonic()
                 raise CezApiError(
                     f"PND login selhal: HTTP {resp.status}, {resp.url.host}{resp.url.path}",
                     status_code=resp.status,
